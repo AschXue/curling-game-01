@@ -1,4 +1,4 @@
-// HAMMER HOUSE — Aurora Curling.
+// HAMMER HOUSE — Championship Curling (10 ends, 160 stones, 6 rinks, 12 drills, 8 skips).
 // Entry builder for the make.fun bounty "Make the best curling game":
 // copies game/ and screenshots/ into the output directory and writes
 // dossier.json with make.fun's vendored library
