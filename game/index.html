@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HAMMER HOUSE — Aurora Curling</title>
+<title>HAMMER HOUSE — Championship Curling: 10 Ends · 160 Stones · 6 Rinks · 12 Drills · 8 Skips</title>
 <style>
   html, body { margin:0; padding:0; height:100%; overflow:hidden;
     background:#04101f; font-family:Arial, Helvetica, sans-serif; }
@@ -17,10 +17,13 @@
 <script src="src/engine.js"></script>
 <script>
 'use strict';
-/* HAMMER HOUSE — Aurora Curling.
-   You (red) vs the AI skip (yellow): 4 ends, 6 stones each per end,
-   hammer + blank-end retention, free-guard-zone and hog-line rules,
-   curl, sweeping, takeouts. Physics/rules live in src/engine.js. */
+/* HAMMER HOUSE — Championship Curling.
+   10 ends · 160 stones · 6 rinks · 12 drills · 8 AI skips.
+   Quick (4x6), Classic (8x8) and Championship (10x8) matches vs a
+   tournament ladder of named AI skips, plus 12 scored one-stone drills.
+   Hammer + blank-end retention, free-guard-zone and hog-line rules,
+   curl, sweeping, takeouts, shot calls, stats and instant replay.
+   Physics/rules/data live in src/engine.js. */
 var E = window.CurlingEngine, C = E.C;
 var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 var params = new URLSearchParams(location.search);
@@ -32,10 +35,14 @@ var NAVY = '#07182e', INK = '#0b2239', TEAL = '#12b5a5', ICE = '#e8f6f9';
 
 // ---- match state ---------------------------------------------------------
 var G = {
-  screen: 'cover',          // cover | game
-  phase: 'aim',             // aim | charge | moving | aiThink | measure | summary | over
-  difficulty: 'pro',
-  stones: [], end: 1, endsTotal: C.ends, hammer: 'red',
+  screen: 'cover',          // cover | game | drills | ladder
+  phase: 'aim',             // aim | charge | moving | aiThink | measure | summary | over | drillResult
+  modeId: 'championship', rinkId: 'aurora', skipIndex: 0,
+  unlocked: 1, beaten: {}, drillStars: {},
+  drill: null, drillResult: null, drillBefore: [],
+  call: null, stats: null, replay: null, replayFrames: [], replayT: 0,
+  predicted: null, unlockNote: '',
+  stones: [], end: 1, endsTotal: 10, hammer: 'red',
   shotIndex: 0, scores: [], total: { red: 0, yellow: 0 },
   aimAngle: 0, spin: 0.75, power: 0, chargeDir: 1,
   deliveredId: null, deliveredTeam: null, before: [], shotLabel: '',
@@ -47,8 +54,39 @@ var G = {
   mouse: { x: 792, y: 240, down: false }, keys: {},
   rand: E.rng((Math.random() * 1e9) | 0), winner: null
 };
-function teamName(t) { return t === 'red' ? 'YOU · RED' : 'AI · YELLOW'; }
-function order() { return E.throwOrder(G.hammer); }
+function teamName(t) { return t === 'red' ? 'YOU · RED' : skip().short + ' · YELLOW'; }
+function mode() { return E.MODES[G.modeId]; }
+function rink() {
+  return E.RINKS.filter(function (r) { return r.id === G.rinkId; })[0] || E.RINKS[0];
+}
+function skip() { return E.SKIPS[G.skipIndex]; }
+function stonesPerEnd() { return G.drill ? 1 : mode().stones; }
+function order() { return E.throwOrder(G.hammer, mode().stones); }
+// Progress (ladder unlocks, drill stars, selections) persists locally;
+// file:// may deny storage, so every access is guarded.
+function saveProgress() {
+  try {
+    localStorage.setItem('hammer-house-v2', JSON.stringify({
+      unlocked: G.unlocked, beaten: G.beaten, drillStars: G.drillStars,
+      modeId: G.modeId, rinkId: G.rinkId, skipIndex: G.skipIndex
+    }));
+  } catch (e) {}
+}
+function loadProgress() {
+  try {
+    var p = JSON.parse(localStorage.getItem('hammer-house-v2') || 'null');
+    if (!p) return;
+    if (E.MODES[p.modeId]) G.modeId = p.modeId;
+    if (E.RINKS.some(function (r) { return r.id === p.rinkId; })) G.rinkId = p.rinkId;
+    G.unlocked = Math.max(1, Math.min(8, p.unlocked || 1));
+    G.skipIndex = Math.max(0, Math.min(G.unlocked - 1, p.skipIndex || 0));
+    G.beaten = p.beaten || {}; G.drillStars = p.drillStars || {};
+  } catch (e) {}
+}
+function freshStats() {
+  return { throws: 0, takeouts: 0, guards: 0, shotRocks: 0,
+           errSum: 0, errN: 0, sweepSecs: 0 };
+}
 function currentTeam() { return order()[G.shotIndex]; }
 function stonesLeft(team) {
   var o = order(), n = 0;
@@ -96,11 +134,25 @@ var sfx = {
 
 // ---- match flow ----------------------------------------------------------
 function startMatch() {
-  G.screen = 'game'; G.end = 1; G.endsTotal = C.ends; G.hammer = 'red';
+  G.screen = 'game'; G.drill = null; G.drillResult = null;
+  G.end = 1; G.endsTotal = mode().ends; G.hammer = 'red';
   G.scores = []; G.total = { red: 0, yellow: 0 }; G.winner = null;
+  G.stats = freshStats(); G.replay = null; G.unlockNote = '';
   G.rand = E.rng((Math.random() * 1e9) | 0);
+  saveProgress();
   startEnd();
-  banner('END 1', 'You have the hammer — AI throws first', 2.4);
+  banner('END 1', mode().label + ' vs ' + skip().name + ' — you hold hammer', 2.6);
+}
+function startDrill(index) {
+  G.drill = E.DRILLS[index]; G.drillResult = null;
+  G.screen = 'game'; G.phase = 'aim'; G.end = 1; G.endsTotal = 1;
+  G.hammer = 'red'; G.scores = []; G.total = { red: 0, yellow: 0 };
+  G.winner = null; G.stats = freshStats(); G.replay = null;
+  G.stones = E.drillStones(G.drill);
+  G.drillBefore = E.cloneStones(G.stones);
+  G.shotIndex = 0; G.aimAngle = 0; G.spin = 0.75; G.power = 0;
+  G.call = null;
+  banner(G.drill.name, G.drill.brief, 3.0);
 }
 function startEnd() {
   G.stones = []; G.shotIndex = 0; G.lastShotRock = null;
@@ -108,14 +160,18 @@ function startEnd() {
   nextTurn();
 }
 function nextTurn() {
-  if (G.shotIndex >= C.stonesPerEnd * 2) return finishEnd();
-  if (currentTeam() === 'red') { G.phase = 'aim'; G.power = 0; }
-  else {
+  if (G.shotIndex >= mode().stones * 2) return finishEnd();
+  if (currentTeam() === 'red') {
+    G.phase = 'aim'; G.power = 0;
+    G.call = E.shotCall({ stones: G.stones, team: 'red',
+      shotIndex: G.shotIndex, hammer: G.hammer,
+      stonesPerEnd: mode().stones });
+  } else {
     G.phase = 'aiThink'; G.aiTimer = DEMO ? 999 : 1.0;
     G.aiPlan = E.chooseShot({
       stones: G.stones, team: 'yellow', shotIndex: G.shotIndex,
       hammer: G.hammer, scoreDiff: G.total.yellow - G.total.red,
-      end: G.end, difficulty: G.difficulty, rand: G.rand
+      end: G.end, skip: skip(), stonesPerEnd: mode().stones, rand: G.rand
     });
   }
 }
@@ -128,12 +184,36 @@ function throwStone(team, angle, power, spin, label) {
   G.stones.push(s);
   G.deliveredId = s.id; G.deliveredTeam = team; G.shotLabel = label || '';
   G.phase = 'moving'; G.settleTimer = 0; G.sweepAmt = 0;
+  var sim = E.simulate(angle, power, spin, 0);
+  G.predicted = { x: sim.x, y: sim.y };
+  G.replayFrames = []; G.replayT = 0; G.replay = null;
   sfx.throwIt();
 }
 function settleShot() {
+  if (G.replayFrames.length > 4)
+    G.replay = { frames: G.replayFrames, t: 0, active: false };
+  if (G.drill) {
+    E.applyHogRule(G.stones, G.deliveredId);
+    G.drillResult = E.evaluateDrill(G.drill, G.drillBefore, G.stones,
+                                     G.deliveredId);
+    var prev = G.drillStars[G.drill.id] || 0;
+    if (G.drillResult.stars > prev) {
+      G.drillStars[G.drill.id] = G.drillResult.stars; saveProgress();
+    }
+    G.phase = 'drillResult';
+    banner(G.drillResult.points + ' PTS · ' +
+           '★★★'.slice(0, G.drillResult.stars) +
+           '☆☆☆'.slice(0, 3 - G.drillResult.stars),
+           G.drillResult.headline, 99);
+    if (G.drillResult.stars >= 2) { sfx.score(); spawnConfetti(); }
+    else if (G.drillResult.stars === 0) sfx.bad();
+    G.stones.forEach(function (s) { s.trail = []; });
+    return;
+  }
   var shotNumber = G.shotIndex + 1;
   var beforeOpp = G.before.filter(function (s) { return s.team !== G.deliveredTeam; }).length;
-  var fgz = E.applyFGZ(G.before, G.stones, G.deliveredId, shotNumber, G.deliveredTeam);
+  var fgz = E.applyFGZ(G.before, G.stones, G.deliveredId, shotNumber,
+                       G.deliveredTeam, mode().fgzShots);
   var hogged = false;
   if (fgz.violation) {
     G.stones = fgz.stones;
@@ -157,6 +237,20 @@ function settleShot() {
       banner('GUARD UP', 'A wall in front of the house', 1.6);
     }
   }
+  if (G.deliveredTeam === 'red' && G.stats) {
+    var st = G.stats, del = deliveredStone();
+    st.throws++;
+    var afterOpp2 = G.stones.filter(function (s) { return s.team === 'yellow'; }).length;
+    var beforeOpp2 = G.before.filter(function (s) { return s.team === 'yellow'; }).length;
+    if (afterOpp2 < beforeOpp2) st.takeouts += beforeOpp2 - afterOpp2;
+    if (del && E.inFGZ(del)) st.guards++;
+    var rk = E.shotRock(G.stones);
+    if (del && rk && rk.id === del.id) st.shotRocks++;
+    if (del && !del.hitAny && G.predicted) {
+      st.errSum += Math.hypot(del.x - G.predicted.x, del.y - G.predicted.y);
+      st.errN++;
+    }
+  }
   G.stones.forEach(function (s) { s.trail = []; });
   G.shotIndex++;
   nextTurn();
@@ -174,9 +268,9 @@ function finishEnd() {
 function afterMeasure() {
   var r = G.endResult;
   var steal = r.team && r.team !== G.hammer;
-  if (r.team) banner((r.team === 'red' ? 'YOU SCORE ' : 'AI SCORES ') + r.points + (steal ? ' — STEAL!' : ''),
+  if (r.team) banner((r.team === 'red' ? 'YOU SCORE ' : skip().short + ' SCORES ') + r.points + (steal ? ' — STEAL!' : ''),
                      'End ' + G.end + ' · ' + G.total.red + ' — ' + G.total.yellow, 2.6);
-  else banner('BLANK END', 'No score — hammer stays with ' + (G.hammer === 'red' ? 'you' : 'the AI'), 2.6);
+  else banner('BLANK END', 'No score — hammer stays with ' + (G.hammer === 'red' ? 'you' : skip().short), 2.6);
   G.hammer = E.nextHammer(G.hammer, r.team);
   if (G.end >= G.endsTotal) {
     if (G.total.red === G.total.yellow) {
@@ -186,7 +280,18 @@ function afterMeasure() {
     }
     G.winner = G.total.red > G.total.yellow ? 'red' : 'yellow';
     G.phase = 'over';
-    if (G.winner === 'red') { sfx.win(); spawnConfetti(); }
+    if (G.winner === 'red') {
+      sfx.win(); spawnConfetti();
+      G.beaten[G.skipIndex] = true;
+      if (G.skipIndex + 1 >= G.unlocked && G.unlocked < 8) {
+        G.unlocked = G.skipIndex + 2;
+        G.unlockNote = 'Unlocked skip ' + G.unlocked + '/8: ' +
+                       E.SKIPS[G.unlocked - 1].name;
+      } else if (G.skipIndex === 7) {
+        G.unlockNote = 'You beat the champion — ladder complete!';
+      }
+      saveProgress();
+    }
     return;
   }
   G.end++;
@@ -230,6 +335,12 @@ function update(dt) {
     p.y += p.vy * dt; p.r += p.vr * dt; return p.y < C.H + 30;
   });
   if (G.paused || G.help || DEMO) return;
+  if (G.replay && G.replay.active) {
+    G.replay.t += dt;
+    if (G.replay.t > G.replay.frames.length * 0.08 + 0.4)
+      G.replay.active = false;
+    return;
+  }
 
   if (G.screen === 'game' && G.phase === 'charge') {
     G.power += G.chargeDir * dt / 1.05;
@@ -249,6 +360,15 @@ function update(dt) {
       else want = aiWantsSweep(s);
     }
     G.sweepAmt += (want - G.sweepAmt) * Math.min(1, dt * 7);
+    if (G.deliveredTeam === 'red' && G.stats && G.sweepAmt > 0.3)
+      G.stats.sweepSecs += dt;
+    G.replayT += dt;
+    if (G.replayT >= 0.08 && G.replayFrames.length < 220) {
+      G.replayT = 0;
+      G.replayFrames.push(G.stones.map(function (st) {
+        return { team: st.team, x: st.x, y: st.y };
+      }));
+    }
     if (G.sweepAmt > 0.35 && s) {
       sweepSfxT -= dt;
       if (sweepSfxT <= 0) { sfx.sweep(); sweepSfxT = 0.16; }
@@ -328,17 +448,48 @@ function hitButton(p) {
 }
 function pressButton(id) {
   audio();
-  if (id === 'play') startMatch();
-  else if (id === 'rematch') startMatch();
-  else if (id.indexOf('diff-') === 0) { G.difficulty = id.slice(5); tone(660, 0.08, 'sine', 0.06); }
+  if (id === 'play' || id === 'rematch') startMatch();
+  else if (id.indexOf('mode-') === 0) {
+    G.modeId = id.slice(5); saveProgress(); tone(660, 0.08, 'sine', 0.06);
+  } else if (id.indexOf('rink-') === 0) {
+    G.rinkId = id.slice(5); saveProgress(); tone(740, 0.08, 'sine', 0.06);
+  } else if (id === 'skip-prev' || id === 'skip-next') {
+    var n = G.skipIndex + (id === 'skip-next' ? 1 : -1);
+    n = Math.max(0, Math.min(G.unlocked - 1, n));
+    G.skipIndex = n; G.rinkId = skip().rink; saveProgress();
+    tone(580, 0.08, 'sine', 0.06);
+  } else if (id.indexOf('skip-') === 0) {
+    var si = +id.slice(5);
+    if (si < G.unlocked) {
+      G.skipIndex = si; G.rinkId = skip().rink; saveProgress();
+      G.screen = 'cover';
+    }
+  } else if (id === 'drills') G.screen = 'drills';
+  else if (id === 'ladder') G.screen = 'ladder';
+  else if (id === 'menu') { G.screen = 'cover'; G.drill = null; G.bannerT = 0; }
+  else if (id === 'drill-retry')
+    startDrill(E.DRILLS.indexOf(G.drill));
+  else if (id === 'drill-next')
+    startDrill((E.DRILLS.indexOf(G.drill) + 1) % E.DRILLS.length);
+  else if (id.indexOf('drill-') === 0) startDrill(+id.slice(6));
+  else if (id === 'replay') {
+    if (G.replay && G.phase !== 'moving') {
+      G.replay.active = true; G.replay.t = 0;
+    }
+  } else if (id === 'call') snapToCall();
   else if (id === 'help') G.help = !G.help;
   else if (id === 'pause') G.paused = !G.paused;
   else if (id === 'sound') { G.muted = !G.muted; }
-  else if (id === 'restart') startMatch();
+  else if (id === 'restart') { if (G.drill) startDrill(E.DRILLS.indexOf(G.drill)); else startMatch(); }
   else if (id === 'continue') {
     if (G.phase === 'measure') afterMeasure();
     else if (G.phase === 'summary') afterSummary();
   }
+}
+function snapToCall() {
+  if (!G.call || G.phase !== 'aim') return;
+  G.aimAngle = G.call.angle; G.spin = G.call.spin;
+  tone(880, 0.09, 'sine', 0.07);
 }
 cv.addEventListener('pointermove', function (ev) {
   var p = toGame(ev); G.mouse.x = p.x; G.mouse.y = p.y;
@@ -349,6 +500,7 @@ cv.addEventListener('pointermove', function (ev) {
 });
 cv.addEventListener('pointerdown', function (ev) {
   var p = toGame(ev); G.mouse.down = true; audio();
+  if (G.replay && G.replay.active) { G.replay.active = false; return; }
   var id = hitButton(p);
   if (id) { pressButton(id); return; }
   if (G.help) { G.help = false; return; }
@@ -372,15 +524,25 @@ window.addEventListener('keydown', function (ev) {
   if (k === ' ') ev.preventDefault();
   if (G.screen === 'cover') {
     if (k === ' ' || k === 'enter') startMatch();
-    if (k === '1') G.difficulty = 'club';
-    if (k === '2') G.difficulty = 'pro';
-    if (k === '3') G.difficulty = 'champion';
+    if (k === '1') G.modeId = 'quick';
+    if (k === '2') G.modeId = 'classic';
+    if (k === '3') G.modeId = 'championship';
+    if (k === 'd') G.screen = 'drills';
+    if (k === 'l') G.screen = 'ladder';
     return;
   }
+  if (G.screen === 'drills' || G.screen === 'ladder') {
+    if (k === 'escape' || k === 'm') G.screen = 'cover';
+    return;
+  }
+  if (G.replay && G.replay.active) { G.replay.active = false; return; }
   if (k === 'h') G.help = !G.help;
-  if (k === 'p' || k === 'escape') G.paused = !G.paused;
+  if (k === 'p') G.paused = !G.paused;
+  if (k === 'escape') { G.screen = 'cover'; G.drill = null; G.bannerT = 0; }
   if (k === 'm') G.muted = !G.muted;
-  if (k === 'r' && G.phase !== 'moving') startMatch();
+  if (k === 'c') snapToCall();
+  if (k === 'v') pressButton('replay');
+  if (k === 'r' && G.phase !== 'moving') pressButton('restart');
   if (G.phase === 'aim' || G.phase === 'charge') {
     if (k === 'arrowup') G.aimAngle = Math.max(-0.30, G.aimAngle - 0.004);
     if (k === 'arrowdown') G.aimAngle = Math.min(0.30, G.aimAngle + 0.004);
@@ -459,11 +621,73 @@ function aurora(alpha) {
   }
   ctx.globalAlpha = 1;
 }
+// Per-rink scenery behind the sheet / on the cover sky band.
+function drawDeco(alpha) {
+  var d = rink().deco, i, x, y;
+  ctx.save(); ctx.globalAlpha = alpha;
+  if (d === 'aurora') { ctx.restore(); aurora(alpha); return; }
+  if (d === 'lanterns') {
+    for (i = 0; i < 9; i++) {
+      x = 70 + i * 140; y = 26 + (i % 3) * 14 + Math.sin(G.time * 1.4 + i) * 3;
+      ctx.strokeStyle = 'rgba(255,220,160,0.7)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, y); ctx.stroke();
+      var g = ctx.createRadialGradient(x, y + 16, 2, x, y + 16, 34);
+      g.addColorStop(0, 'rgba(255,190,80,0.95)');
+      g.addColorStop(1, 'rgba(255,140,40,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(x, y + 16, 34, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x, y + 16, 13, 17, 0, 0, 7);
+      ctx.fillStyle = i % 2 ? '#ff9f1c' : '#e63946'; ctx.fill();
+      ctx.strokeStyle = 'rgba(90,40,0,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+    }
+  } else if (d === 'velvet') {
+    for (i = 0; i < 7; i++) {
+      x = i * 200 - 40;
+      var vg = ctx.createLinearGradient(x, 0, x + 130, 0);
+      vg.addColorStop(0, 'rgba(90,10,70,0.85)');
+      vg.addColorStop(0.5, 'rgba(180,40,110,0.55)');
+      vg.addColorStop(1, 'rgba(90,10,70,0.85)');
+      ctx.fillStyle = vg; ctx.fillRect(x, 0, 130, 64);
+    }
+    ctx.fillStyle = 'rgba(255,215,130,0.9)';
+    for (i = 0; i < 26; i++) {
+      ctx.beginPath();
+      ctx.arc(30 + i * 49, 14 + (i % 2) * 12, 3.2, 0, 7); ctx.fill();
+    }
+  } else if (d === 'peaks' || d === 'pines') {
+    ctx.fillStyle = d === 'peaks' ? 'rgba(220,238,251,0.85)' : 'rgba(16,70,48,0.9)';
+    for (i = 0; i < 8; i++) {
+      x = i * 175 - 60;
+      ctx.beginPath(); ctx.moveTo(x, 66);
+      ctx.lineTo(x + 88, 4 + (i % 3) * 10); ctx.lineTo(x + 176, 66);
+      ctx.closePath(); ctx.fill();
+    }
+    if (d === 'pines') {
+      ctx.fillStyle = 'rgba(8,46,32,0.95)';
+      for (i = 0; i < 22; i++) {
+        x = 16 + i * 59; y = 66;
+        ctx.beginPath(); ctx.moveTo(x, y - 34 - (i % 3) * 7);
+        ctx.lineTo(x - 13, y); ctx.lineTo(x + 13, y); ctx.closePath(); ctx.fill();
+      }
+    }
+  } else if (d === 'neon') {
+    var cols = ['#00e5ff', '#ff2fb3', '#ffe600', '#7c4dff'];
+    for (i = 0; i < 12; i++) {
+      x = 34 + i * 108;
+      ctx.strokeStyle = cols[i % 4]; ctx.lineWidth = 3;
+      ctx.shadowColor = cols[i % 4]; ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(x, 30, 13, 0, 7); ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
 function drawHouse(cx, cy, R) {
-  var rings = [[1, '#1565d8'], [0.67, '#ffffff'], [0.34, RED], [0.115, '#ffffff']];
+  var ringCol = rink().ring;
+  var rings = [[1, ringCol], [0.67, '#ffffff'], [0.34, RED], [0.115, '#ffffff']];
   ctx.save();
   ctx.shadowColor = 'rgba(11,34,57,0.28)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 5;
-  ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fillStyle = '#1565d8'; ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fillStyle = ringCol; ctx.fill();
   ctx.restore();
   rings.forEach(function (r) {
     ctx.beginPath(); ctx.arc(cx, cy, R * r[0], 0, 7);
@@ -480,10 +704,10 @@ function drawSheet() {
   ctx.save();
   ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 22; ctx.shadowOffsetY = 8;
   rr(s.x0 - 10, s.y0 - 10, s.x1 - s.x0 + 20, s.y1 - s.y0 + 20, 20);
-  ctx.fillStyle = '#0d3b63'; ctx.fill(); ctx.restore();
+  ctx.fillStyle = rink().board; ctx.fill(); ctx.restore();
   var grad = ctx.createLinearGradient(s.x0, s.y0, s.x1, s.y1);
-  grad.addColorStop(0, '#f2fbfd'); grad.addColorStop(0.55, ICE);
-  grad.addColorStop(1, '#cfeef5');
+  grad.addColorStop(0, rink().ice0); grad.addColorStop(0.55, ICE);
+  grad.addColorStop(1, rink().ice1);
   rr(s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0, 14); ctx.fillStyle = grad; ctx.fill();
   ctx.save(); rr(s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0, 14); ctx.clip();
   // pebble + scratches (deterministic)
@@ -586,73 +810,175 @@ function drawCurler(x, y, team, pose, flip) {
 
 // ---- cover ---------------------------------------------------------------
 function drawCover() {
-  var bg = ctx.createLinearGradient(0, 0, 0, C.H);
-  bg.addColorStop(0, '#04101f'); bg.addColorStop(0.6, '#0a2c4f'); bg.addColorStop(1, '#0d4a63');
+  var r = rink();
+  // BRIGHT ice backdrop so the cover reads at thumbnail size.
+  var bg = ctx.createLinearGradient(0, 0, C.W, C.H);
+  bg.addColorStop(0, '#ffffff'); bg.addColorStop(0.55, r.ice0);
+  bg.addColorStop(1, r.ice1);
   ctx.fillStyle = bg; ctx.fillRect(0, 0, C.W, C.H);
-  aurora(1);
-  // giant house filling the right of the frame
-  ctx.save(); ctx.beginPath(); ctx.rect(560, 0, C.W - 560, C.H); ctx.clip();
-  var ice = ctx.createLinearGradient(560, 0, C.W, C.H);
-  ice.addColorStop(0, '#dff3f8'); ice.addColorStop(1, '#a8dcea');
-  ctx.fillStyle = ice; ctx.fillRect(560, 0, C.W - 560, C.H);
-  ctx.strokeStyle = 'rgba(140,190,210,0.4)'; ctx.lineWidth = 2;
-  for (var i = 0; i < 16; i++) {
-    ctx.beginPath(); ctx.moveTo(570, 22 + i * 30);
-    ctx.lineTo(C.W, 8 + i * 31); ctx.stroke();
-  }
-  drawHouse(1015, 252, 252);
-  ctx.restore();
-  // hero stones on the button
+  // rink scenery band along the top
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, C.W, 58); ctx.clip();
+  ctx.fillStyle = r.bg1; ctx.fillRect(0, 0, C.W, 58);
+  drawDeco(1); ctx.restore();
+  // giant house, right side
+  drawHouse(1085, 268, 228);
+  ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 12;
+  ctx.lineCap = 'round'; ctx.setLineDash([2, 16]);
+  ctx.beginPath(); ctx.moveTo(760, 430);
+  ctx.quadraticCurveTo(920, 380, 1048, 292); ctx.stroke(); ctx.restore();
   var hero = [
-    { team: 'red', x: 985, y: 222, vx: 0, vy: 0, handleAng: 0.5 },
-    { team: 'yellow', x: 1046, y: 286, vx: 0, vy: 0, handleAng: -0.7 },
-    { team: 'red', x: 920, y: 318, vx: 0, vy: 0, handleAng: 1.2 },
-    { team: 'yellow', x: 1108, y: 176, vx: 0, vy: 0, handleAng: 0.2 },
-    { team: 'red', x: 700, y: 128, vx: 0, vy: 0, handleAng: -0.3 }
+    { team: 'red', x: 1058, y: 252, vx: 0, vy: 0, handleAng: 0.5 },
+    { team: 'yellow', x: 1122, y: 312, vx: 0, vy: 0, handleAng: -0.7 },
+    { team: 'red', x: 985, y: 338, vx: 0, vy: 0, handleAng: 1.2 },
+    { team: 'yellow', x: 1170, y: 200, vx: 0, vy: 0, handleAng: 0.2 }
   ];
-  // brush trail swoosh to the button stone
-  ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 13;
-  ctx.lineCap = 'round'; ctx.setLineDash([2, 17]);
-  ctx.beginPath(); ctx.moveTo(640, 398);
-  ctx.quadraticCurveTo(800, 330, 968, 236); ctx.stroke(); ctx.restore();
   hero.forEach(function (s) { drawStone(s); });
-  drawCurler(905, 196, 'red', 'sweep', false);
-  drawCurler(946, 268, 'red', 'sweep', false);
+  drawCurler(1002, 222, 'red', 'sweep', false);
 
-  txt('AURORA CURLING CLUB  ·  EST. TONIGHT', 46, 36, 17, '#8fe3d8', 'left', 900);
-  txtStroke('HAMMER', 44, 102, 96, '#ffffff', NAVY, 'left', 13);
-  txtStroke('HOUSE', 44, 192, 96, YEL, NAVY, 'left', 13);
-  txt('Out-draw, out-guard and out-sweep the AI skip.', 48, 244, 22, '#dcefff', 'left', 700);
-  txt('4 ends · 6 stones each · hammer, steals & takeouts.', 48, 270, 19, '#a9cbe8', 'left', 700);
+  txt(r.name + ' RINK · ' + r.tag.toUpperCase(), 46, 82, 16, r.accent, 'left', 900);
+  txtStroke('HAMMER HOUSE', 42, 128, 84, INK, '#ffffff', 'left', 10);
+  // quantified banner — the whole game in one line
+  rr(44, 164, 792, 48, 24); ctx.fillStyle = NAVY; ctx.fill();
+  txt('10 ENDS · 160 STONES · 6 RINKS · 12 DRILLS · 8 SKIPS',
+      440, 189, 27, '#ffffff', 'center', 900);
+  txt('Out-draw, out-guard & out-sweep the ladder. Hammer, steals, FGZ, hog line.',
+      46, 234, 19, INK, 'left', 800);
 
-  // Controls live entirely in the left panel (ice starts at x=560):
-  // PLAY + difficulty row and the how-to strip share a right edge at 536.
-  txt('AI SKIP', 391, 293, 13, '#8fe3d8', 'center', 900);
-  button('play', 48, 312, 188, 50, '▶  PLAY MATCH', RED, '#ffffff', 21);
-  var diffs = [['club', 'CLUB', 246, 80], ['pro', 'PRO', 334, 72],
-               ['champion', 'CHAMPION', 414, 122]];
-  diffs.forEach(function (d) {
-    var sel = G.difficulty === d[0];
-    button('diff-' + d[0], d[2], 312, d[3], 50, d[1],
-           sel ? YEL : 'rgba(7,24,46,0.78)', sel ? INK : '#ffffff', 16);
+  // mode select
+  var modes = [['quick', 'QUICK 4×6', 44, 176], ['classic', 'CLASSIC 8×8', 230, 196],
+               ['championship', 'CHAMPIONSHIP 10×8', 436, 292]];
+  modes.forEach(function (m) {
+    var sel = G.modeId === m[0];
+    button('mode-' + m[0], m[2], 252, m[3], 48, m[1],
+           sel ? RED : '#ffffff', sel ? '#ffffff' : INK, 19);
+  });
+  // rink select (swatch + name)
+  E.RINKS.forEach(function (rk, i) {
+    var x = 44 + i * 124, sel = G.rinkId === rk.id;
+    button('rink-' + rk.id, x, 310, 116, 42, rk.name,
+           sel ? rk.ring : 'rgba(255,255,255,0.85)',
+           sel ? '#ffffff' : INK, 15);
+    ctx.beginPath(); ctx.arc(x + 16, 331, 8, 0, 7);
+    ctx.fillStyle = rk.accent; ctx.fill();
+    ctx.strokeStyle = 'rgba(11,34,57,0.4)'; ctx.lineWidth = 1.4; ctx.stroke();
   });
 
-  // how-to strip
-  rr(44, 374, 492, 68, 14); ctx.fillStyle = 'rgba(4,16,31,0.72)'; ctx.fill();
-  ctx.strokeStyle = 'rgba(143,227,216,0.5)'; ctx.lineWidth = 1.6; ctx.stroke();
-  txt('MOUSE aim · HOLD + RELEASE power · Q/E curl · SWEEP', 64, 397, 16, '#ffffff', 'left', 900);
-  txt('Arrows aim · Space throws · S sweeps · H help · P pause · M mute', 64, 421, 14.5, '#a9cbe8', 'left', 700);
-  txt('Closest to the button scores!', 948, 452, 19, '#0b2239', 'center', 900);
+  // play / drills / ladder
+  button('play', 44, 366, 300, 66, '▶  PLAY MATCH', RED, '#ffffff', 27);
+  var stars = Object.keys(G.drillStars).reduce(function (a, k) {
+    return a + G.drillStars[k];
+  }, 0);
+  button('drills', 356, 366, 196, 66, '★ 12 DRILLS', TEAL, '#ffffff', 22);
+  button('ladder', 564, 366, 164, 66, '🏆 LADDER', NAVY, '#ffffff', 21);
+  txt('Mouse aim · HOLD+RELEASE throw · Q/E curl · SWEEP · C shot call' +
+      (stars ? '  ·  drill stars ' + stars + '/36' : ''),
+      46, 452, 16, INK, 'left', 800);
+
+  // skip card (bottom right, over the house edge)
+  var sk = skip();
+  rr(752, 366, 484, 66, 16); ctx.fillStyle = 'rgba(7,24,46,0.94)'; ctx.fill();
+  ctx.strokeStyle = YEL; ctx.lineWidth = 2; ctx.stroke();
+  button('skip-prev', 762, 378, 42, 42, '◀',
+         G.skipIndex > 0 ? 'rgba(255,255,255,0.2)' : 'rgba(255,255,255,0.07)',
+         '#ffffff', 18);
+  button('skip-next', 1184, 378, 42, 42, '▶',
+         G.skipIndex < G.unlocked - 1 ? 'rgba(255,255,255,0.2)'
+                                      : 'rgba(255,255,255,0.07)',
+         '#ffffff', 18);
+  txt('SKIP ' + (G.skipIndex + 1) + '/8' +
+      (G.beaten[G.skipIndex] ? ' · BEATEN ✓' : ''),
+      994, 384, 14, '#8fe3d8', 'center', 900);
+  txt(sk.name, 994, 406, 21, '#ffffff', 'center', 900);
+  txt('★★★★★★★★'.slice(0, G.skipIndex + 1) +
+      '☆☆☆☆☆☆☆☆'.slice(0, 7 - G.skipIndex),
+      994, 426, 13, YEL, 'center', 900);
+}
+
+// ---- drills + ladder screens ---------------------------------------------
+function drawDrills() {
+  var r = rink();
+  var bg = ctx.createLinearGradient(0, 0, 0, C.H);
+  bg.addColorStop(0, r.bg0); bg.addColorStop(1, r.bg1);
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, C.W, C.H);
+  drawDeco(0.8);
+  txtStroke('12 DRILLS', 44, 44, 52, '#ffffff', NAVY, 'left', 9);
+  var stars = Object.keys(G.drillStars).reduce(function (a, k) {
+    return a + G.drillStars[k];
+  }, 0);
+  txt('One stone each · earn up to ★★★ per drill · total ' + stars + '/36',
+      330, 46, 20, '#dcefff', 'left', 800);
+  button('menu', 1136, 20, 116, 44, '◀ MENU', RED, '#ffffff', 18);
+  E.DRILLS.forEach(function (d, i) {
+    var col = i % 4, row = (i / 4) | 0;
+    var x = 36 + col * 306, y = 84 + row * 128, w = 292, h = 114;
+    var st = G.drillStars[d.id] || 0;
+    button('drill-' + i, x, y, w, h, '', '#ffffff', INK, 18);
+    var dLabel = (i + 1) + '. ' + d.name;
+    txt(dLabel, x + 18, y + 30, dLabel.length > 21 ? 14 : dLabel.length > 18 ? 16 : 19, INK, 'left', 900);
+    txt('★★★'.slice(0, st) + '☆☆☆'.slice(0, 3 - st),
+        x + w - 18, y + 30, 20, '#e8a100', 'right', 900);
+    // brief, wrapped by hand to two lines
+    var words = d.brief.split(' '), line1 = '', line2 = '';
+    words.forEach(function (wd) {
+      if ((line1 + ' ' + wd).length <= 34 && !line2) line1 = (line1 + ' ' + wd).trim();
+      else line2 = (line2 + ' ' + wd).trim();
+    });
+    txt(line1, x + 18, y + 60, 15.5, '#33506e', 'left', 700);
+    txt(line2, x + 18, y + 82, 15.5, '#33506e', 'left', 700);
+  });
+}
+function drawLadder() {
+  var r = rink();
+  var bg = ctx.createLinearGradient(0, 0, 0, C.H);
+  bg.addColorStop(0, r.bg0); bg.addColorStop(1, r.bg1);
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, C.W, C.H);
+  drawDeco(0.8);
+  txtStroke('SKIP LADDER', 44, 44, 52, '#ffffff', NAVY, 'left', 9);
+  txt('Beat a skip to unlock the next. Click an unlocked skip to play them.',
+      404, 46, 19, '#dcefff', 'left', 800);
+  button('menu', 1136, 20, 116, 44, '◀ MENU', RED, '#ffffff', 18);
+  E.SKIPS.forEach(function (sk, i) {
+    var col = i % 4, row = (i / 4) | 0;
+    var x = 36 + col * 306, y = 92 + row * 176, w = 292, h = 160;
+    var locked = i >= G.unlocked, sel = i === G.skipIndex;
+    button('skip-' + i, x, y, w, h, '',
+           locked ? 'rgba(20,34,54,0.92)' : '#ffffff', INK, 18);
+    if (sel) {
+      rr(x, y, w, h, 14); ctx.strokeStyle = YEL; ctx.lineWidth = 5; ctx.stroke();
+    }
+    var home = E.RINKS.filter(function (rk) { return rk.id === sk.rink; })[0];
+    ctx.beginPath(); ctx.arc(x + 34, y + 38, 20, 0, 7);
+    ctx.fillStyle = locked ? '#33475e' : home.ring; ctx.fill();
+    txt(locked ? '🔒' : String(i + 1), x + 34, y + 39, 20, '#ffffff', 'center', 900);
+    txt('SKIP ' + (i + 1) + '/8' + (G.beaten[i] ? ' · BEATEN ✓' : ''),
+        x + 66, y + 26, 14, locked ? '#7d93ad' : '#067a6e', 'left', 900);
+    txt(locked ? '???' : sk.name.split(' ')[0] + ' ' + sk.short,
+        x + 66, y + 50, 20, locked ? '#7d93ad' : INK, 'left', 900);
+    txt('★★★★★★★★'.slice(0, i + 1) + '☆☆☆☆☆☆☆☆'.slice(0, 7 - i),
+        x + 18, y + 84, 16, '#e8a100', 'left', 900);
+    txt(locked ? 'Beat skip ' + i + ' to unlock' : home.name + ' RINK',
+        x + 18, y + 110, 15, locked ? '#7d93ad' : '#33506e', 'left', 800);
+    if (!locked) {
+      var words = sk.style.split(' '), line = '', lines = [];
+      words.forEach(function (wd) {
+        if ((line + ' ' + wd).length > 36) { lines.push(line); line = wd; }
+        else line = (line + ' ' + wd).trim();
+      });
+      lines.push(line);
+      txt(lines[0] || '', x + 18, y + 134, 14.5, '#33506e', 'left', 700);
+    }
+  });
 }
 
 // ---- game screen ---------------------------------------------------------
 function drawTopBar() {
   var bg = ctx.createLinearGradient(0, 0, C.W, 0);
-  bg.addColorStop(0, NAVY); bg.addColorStop(1, '#0d3b63');
+  bg.addColorStop(0, rink().bg0); bg.addColorStop(1, rink().board);
   ctx.fillStyle = bg; ctx.fillRect(0, 0, C.W, 52);
-  aurora(0.55);
+  drawDeco(0.5);
   txt('HAMMER HOUSE', 22, 27, 22, '#ffffff', 'left', 900);
-  var endLabel = 'END ' + G.end + (G.end > C.ends ? ' · EXTRA' : ' / ' + C.ends);
+  var endLabel = G.drill ? 'DRILL' :
+    'END ' + G.end + (G.end > mode().ends ? ' · EXTRA' : ' / ' + mode().ends);
   rr(300, 9, 158, 34, 17); ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.fill();
   txt(endLabel, 379, 27, 19, '#8fe3d8', 'center', 900);
   // score bug
@@ -662,13 +988,15 @@ function drawTopBar() {
   txtStroke(String(G.total.red), 612, 27, 32, RED, '#ffffff', 'center', 5);
   txt('—', 648, 27, 22, INK, 'center', 900);
   txtStroke(String(G.total.yellow), 686, 27, 32, YEL_D, '#ffffff', 'center', 5);
-  txt('AI', 718, 27, 19, INK, 'left', 900);
+  txt(G.drill ? 'DRILL' : skip().short, 718, 27, 15, INK, 'left', 900);
   ctx.beginPath(); ctx.arc(772, 26, 13, 0, 7); ctx.fillStyle = YEL; ctx.fill();
-  var ham = G.hammer === 'red' ? '🔨 HAMMER: YOU' : '🔨 HAMMER: AI';
+  var ham = G.drill ? '★ ' + G.drill.name :
+    (G.hammer === 'red' ? '🔨 HAMMER: YOU' : '🔨 HAMMER: ' + skip().short);
   rr(826, 9, 196, 34, 17);
-  ctx.fillStyle = G.hammer === 'red' ? RED : YEL; ctx.fill();
-  txt(ham, 924, 27, 18, G.hammer === 'red' ? '#ffffff' : INK, 'center', 900);
-  txt(E.DIFFICULTY[G.difficulty].label + ' SKIP', 1042, 27, 16, '#a9cbe8', 'left', 900);
+  ctx.fillStyle = G.drill ? TEAL : G.hammer === 'red' ? RED : YEL; ctx.fill();
+  txt(ham, 924, 27, G.drill && ham.length > 20 ? 13.5 : 17,
+      G.hammer === 'red' || G.drill ? '#ffffff' : INK, 'center', 900);
+  txt(rink().name + ' RINK', 1036, 27, 13.5, '#a9cbe8', 'left', 900);
   button('sound', 1152, 9, 44, 34, G.muted ? '🔇' : '🔊', 'rgba(255,255,255,0.16)', '#ffffff', 17);
   button('pause', 1204, 9, 44, 34, '⏸', 'rgba(255,255,255,0.16)', '#ffffff', 17);
 }
@@ -687,40 +1015,58 @@ function drawPanel() {
   var x = 968, w = 292;
   rr(x, 62, w, 356, 16); ctx.fillStyle = 'rgba(7,24,46,0.94)'; ctx.fill();
   ctx.strokeStyle = 'rgba(143,227,216,0.45)'; ctx.lineWidth = 1.6; ctx.stroke();
-  // scoreboard by end
-  txt('SCOREBOARD', x + 18, 86, 16, '#8fe3d8', 'left', 900);
-  var cols = Math.max(C.ends, G.scores.length, G.end);
-  var cw = Math.min(30, (w - 176) / cols);
-  txt('', 0, 0, 1, '#fff');
-  for (var i = 0; i < cols; i++) {
-    var cx = x + 162 + i * cw + cw / 2;
-    txt(String(i + 1), cx, 86, 14, '#a9cbe8', 'center', 900);
-    var sc = G.scores[i];
-    var cur = i === G.end - 1 && !sc;
-    if (cur) { rr(cx - cw / 2 + 2, 98, cw - 4, 52, 8); ctx.fillStyle = 'rgba(255,183,3,0.22)'; ctx.fill(); }
-    txt(sc ? String(sc.red) : (cur ? '·' : '–'), cx, 114, 19, '#ff8b96', 'center', 900);
-    txt(sc ? String(sc.yellow) : (cur ? '·' : '–'), cx, 139, 19, '#ffd34d', 'center', 900);
+  // scoreboard by end (fits all 10 championship ends)
+  txt(G.drill ? 'DRILL TARGET' : 'SCOREBOARD · ' + mode().label,
+      x + 18, 78, 14.5, '#8fe3d8', 'left', 900);
+  if (G.drill) {
+    txt(G.drill.name, x + 18, 114, 17, '#ffffff', 'left', 900);
+    var bw = G.drill.brief.split(' '), bl1 = '', bl2 = '';
+    bw.forEach(function (wd) {
+      if ((bl1 + ' ' + wd).length <= 33 && !bl2) bl1 = (bl1 + ' ' + wd).trim();
+      else bl2 = (bl2 + ' ' + wd).trim();
+    });
+    txt(bl1, x + 18, 136, 14, '#a9cbe8', 'left', 700);
+    txt(bl2, x + 18, 154, 14, '#a9cbe8', 'left', 700);
+  } else {
+    var cols = Math.max(mode().ends, G.scores.length, G.end);
+    var cw = Math.min(34, (w - 64) / cols);
+    for (var i = 0; i < cols; i++) {
+      var cx = x + 52 + i * cw + cw / 2;
+      txt(String(i + 1), cx, 97, 12.5, '#a9cbe8', 'center', 900);
+      var sc = G.scores[i];
+      var cur = i === G.end - 1 && !sc;
+      if (cur) { rr(cx - cw / 2 + 1, 106, cw - 2, 44, 7); ctx.fillStyle = 'rgba(255,183,3,0.22)'; ctx.fill(); }
+      txt(sc ? String(sc.red) : (cur ? '·' : '–'), cx, 119, 18, '#ff8b96', 'center', 900);
+      txt(sc ? String(sc.yellow) : (cur ? '·' : '–'), cx, 141, 18, '#ffd34d', 'center', 900);
+    }
+    txt('YOU', x + 18, 119, 14, '#ff8b96', 'left', 900);
+    txt(skip().short.slice(0, 4), x + 18, 141, 13, '#ffd34d', 'left', 900);
   }
-  txt('YOU', x + 18, 114, 15, '#ff8b96', 'left', 900);
-  txt('AI', x + 18, 139, 15, '#ffd34d', 'left', 900);
   ctx.beginPath(); ctx.moveTo(x + 16, 158); ctx.lineTo(x + w - 16, 158);
   ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1.4; ctx.stroke();
-  // stones remaining
+  // stones remaining (up to 8 per team)
   ['red', 'yellow'].forEach(function (team, row) {
     var y = 182 + row * 34;
-    txt(team === 'red' ? 'YOUR STONES' : 'AI STONES', x + 18, y, 14,
+    txt((team === 'red' ? 'YOU' : skip().short.slice(0, 7)) +
+        (!G.drill && G.hammer === team ? ' 🔨' : ''), x + 18, y, 13.5,
         team === 'red' ? '#ff8b96' : '#ffd34d', 'left', 900);
-    var left = (G.phase === 'measure' || G.phase === 'summary' || G.phase === 'over')
-      ? 0 : stonesLeft(team);
-    for (var i = 0; i < C.stonesPerEnd; i++) {
-      var sx = x + 140 + i * 21;
+    var per = G.drill ? 1 : mode().stones;
+    var left = G.drill ? (G.phase === 'aim' || G.phase === 'charge' ? 1 : 0)
+      : (G.phase === 'measure' || G.phase === 'summary' || G.phase === 'over')
+        ? 0 : stonesLeft(team);
+    if (team === 'yellow' && G.drill) left = 0;
+    for (var i = 0; i < per; i++) {
+      var sx = x + 118 + i * 20;
       ctx.beginPath(); ctx.arc(sx, y, 8.5, 0, 7);
       ctx.fillStyle = i < left ? (team === 'red' ? RED : YEL) : 'rgba(255,255,255,0.14)';
       ctx.fill();
       ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 1.2; ctx.stroke();
     }
-    if (G.hammer === team) txt('🔨', x + w - 20, y, 17, '#fff', 'center');
   });
+  if (G.stats && !G.drill)
+    txt('Takeouts ' + G.stats.takeouts + ' · Guards ' + G.stats.guards +
+        ' · Shot rocks ' + G.stats.shotRocks,
+        x + 18, 232, 13.5, '#a9cbe8', 'left', 800);
   ctx.beginPath(); ctx.moveTo(x + 16, 240); ctx.lineTo(x + w - 16, 240);
   ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.stroke();
   // meters
@@ -750,24 +1096,46 @@ function drawPanel() {
   ctx.fillStyle = '#4da3ff'; ctx.fill();
   ctx.beginPath(); ctx.moveTo(mid, 341); ctx.lineTo(mid, 358);
   ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+  // suggested weight marker from the skip's call
+  if (G.call && (G.phase === 'aim' || G.phase === 'charge')) {
+    var mx = x + 18 + (w - 36) * G.call.power;
+    ctx.beginPath(); ctx.moveTo(mx, 266); ctx.lineTo(mx - 6, 256);
+    ctx.lineTo(mx + 6, 256); ctx.closePath();
+    ctx.fillStyle = YEL; ctx.fill();
+  }
   if (G.phase === 'moving') {
     meter(x + 18, 382, w - 36, G.sweepAmt, '#8fe3d8', 'SWEEP',
           G.sweepAmt > 0.3 ? 'HARD!' : '');
+  } else if (G.phase === 'drillResult') {
+    button('drill-retry', x + 18, 368, 82, 36, '↻ RETRY', RED, '#ffffff', 15);
+    button('drill-next', x + 106, 368, 82, 36, 'NEXT ▶', TEAL, '#ffffff', 15);
+    button('drills', x + 194, 368, 80, 36, 'DRILLS', 'rgba(255,255,255,0.16)', '#ffffff', 15);
   } else {
-    button('help', x + 18, 368, 122, 36, '?  HELP', 'rgba(255,255,255,0.16)', '#ffffff', 16);
-    button('restart', x + 152, 368, 122, 36, '↻ RESTART', 'rgba(255,255,255,0.16)', '#ffffff', 16);
+    button('help', x + 18, 368, 82, 36, '? HELP', 'rgba(255,255,255,0.16)', '#ffffff', 15);
+    button('replay', x + 106, 368, 82, 36, '▶ REPLAY',
+           G.replay ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.06)',
+           '#ffffff', 14);
+    button('restart', x + 194, 368, 80, 36, '↻ RESET', 'rgba(255,255,255,0.16)', '#ffffff', 15);
   }
 }
 function shotHint() {
-  if (G.phase === 'aim') return 'Aim with the mouse — HOLD to charge, RELEASE to throw';
+  if (G.phase === 'drillResult' && G.drillResult)
+    return G.drillResult.headline + ' — RETRY, NEXT drill, or pick another';
+  if (G.phase === 'aim') {
+    if (G.drill) return G.drill.brief + '  HOLD to charge, RELEASE to throw';
+    if (G.call) return 'SKIP’S CALL: ' + G.call.call + ' — ' + G.call.reason +
+                       '  ·  C lines it up, ▼ = ' + G.call.weight;
+    return 'Aim with the mouse — HOLD to charge, RELEASE to throw';
+  }
   if (G.phase === 'charge') return 'Release at your weight… GUARD · DRAW · TAKEOUT';
-  if (G.phase === 'aiThink') return 'AI skip calls: ' + (G.aiPlan ? G.aiPlan.label : '…');
+  if (G.phase === 'aiThink')
+    return skip().short + ' calls: ' + (G.aiPlan ? G.aiPlan.label : '…');
   if (G.phase === 'moving')
     return G.deliveredTeam === 'red' ? 'HOLD mouse / S to SWEEP — straighter + farther!'
-                                     : 'AI stone running — watch the curl…';
+                                     : skip().short + '’s stone running — watch the curl…';
   if (G.phase === 'measure') return 'Measuring to the button… click to continue';
   if (G.phase === 'summary') return 'Next end coming up…';
-  if (G.phase === 'over') return 'Match over';
+  if (G.phase === 'over') return 'Match over — REMATCH or Esc for menu';
   return '';
 }
 function drawAimGuide() {
@@ -801,7 +1169,7 @@ function drawAimGuide() {
 }
 function drawGame() {
   var bg = ctx.createLinearGradient(0, 0, 0, C.H);
-  bg.addColorStop(0, '#06182c'); bg.addColorStop(1, '#0a3350');
+  bg.addColorStop(0, rink().bg0); bg.addColorStop(1, rink().bg1);
   ctx.fillStyle = bg; ctx.fillRect(0, 0, C.W, C.H);
   drawTopBar();
   ctx.save();
@@ -818,6 +1186,28 @@ function drawGame() {
     ctx.lineTo(s.x, s.y); ctx.stroke(); ctx.restore();
   });
   drawAimGuide();
+  // drill target marker
+  if (G.drill && (G.drill.goal === 'target' || G.drill.goal === 'guard')) {
+    var dtx = C.button.x + G.drill.tx, dty = C.button.y + G.drill.ty;
+    var dp = 1 + Math.sin(G.time * 5) * 0.14;
+    ctx.beginPath(); ctx.arc(dtx, dty, 26 * dp, 0, 7);
+    ctx.strokeStyle = '#e8a100'; ctx.lineWidth = 4; ctx.stroke();
+    ctx.beginPath(); ctx.arc(dtx, dty, 5, 0, 7);
+    ctx.fillStyle = '#e8a100'; ctx.fill();
+    txtStroke('TARGET', dtx, dty - 40, 15, '#ffffff', NAVY, 'center', 5);
+  }
+  // instant replay ghost stones
+  if (G.replay && G.replay.active && G.replay.frames.length) {
+    var fi = Math.min(G.replay.frames.length - 1,
+                      Math.floor(G.replay.t / 0.08));
+    ctx.save(); ctx.globalAlpha = 0.82;
+    G.replay.frames[fi].forEach(function (fs) {
+      drawStone({ team: fs.team, x: fs.x, y: fs.y, vx: 1, vy: 0 });
+    });
+    ctx.restore();
+    rr(386, 62, 216, 38, 19); ctx.fillStyle = 'rgba(4,16,31,0.85)'; ctx.fill();
+    txt('▶ REPLAY · click to exit', 494, 82, 16, '#8fe3d8', 'center', 900);
+  }
   var rock = (G.phase === 'measure' || G.phase === 'summary' || G.phase === 'over')
     ? null : E.shotRock(G.stones);
   var counting = G.endResult && (G.phase === 'measure' || G.phase === 'summary' || G.phase === 'over')
@@ -870,7 +1260,9 @@ function drawGame() {
   rr(26, 430, 926, 40, 13); ctx.fillStyle = 'rgba(4,16,31,0.78)'; ctx.fill();
   ctx.strokeStyle = 'rgba(143,227,216,0.4)'; ctx.lineWidth = 1.4; ctx.stroke();
   txt('▶', 48, 451, 17, TEAL, 'center', 900);
-  txt(shotHint(), 70, 451, 19, '#ffffff', 'left', 800);
+  var hint = shotHint();
+  txt(hint, 70, 451, hint.length > 76 ? 15.5 : 19, '#ffffff', 'left', 800);
+  button('menu', 868, 436, 76, 30, 'MENU', 'rgba(255,255,255,0.16)', '#ffffff', 14);
   // banner
   if (G.bannerT > 0 && G.banner) {
     var a = Math.min(1, G.bannerT / 0.35);
@@ -895,10 +1287,20 @@ function drawGameOver() {
   txtStroke(win ? 'YOU WIN!' : 'AI WINS', 640, 196, 84,
             win ? '#ffffff' : YEL, NAVY, 'center', 13);
   txtStroke(G.total.red + ' — ' + G.total.yellow, 640, 272, 58, '#ffffff', NAVY, 'center', 10);
-  txt(win ? 'The hammer house is yours. Aurora champion!' :
-            'The AI skip keeps the house — run it back!',
-      640, 322, 21, '#ffffff', 'center', 800);
-  button('rematch', 512, 352, 256, 58, '↻  REMATCH', RED, '#ffffff', 24);
+  txt(win ? 'You beat ' + skip().name + '!' :
+            skip().short + ' keeps the house — run it back!',
+      640, 318, 21, '#ffffff', 'center', 800);
+  if (G.stats) {
+    var avgErr = G.stats.errN ? Math.round(G.stats.errSum / G.stats.errN) : 0;
+    txt('Your match: ' + G.stats.takeouts + ' takeouts · ' + G.stats.guards +
+        ' guards · ' + G.stats.shotRocks + ' shot rocks · draw error ' +
+        avgErr + ' · swept ' + G.stats.sweepSecs.toFixed(0) + 's',
+        640, 344, 16.5, '#dcefff', 'center', 800);
+  }
+  if (G.unlockNote)
+    txtStroke('🏆 ' + G.unlockNote, 640, 368, 19, YEL, NAVY, 'center', 5);
+  button('rematch', 452, 388, 240, 54, '↻  REMATCH', RED, '#ffffff', 23);
+  button('menu', 708, 388, 170, 54, 'MENU', NAVY, '#ffffff', 21);
   G.confetti.forEach(function (p) {
     ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.r);
     ctx.fillStyle = p.c; ctx.fillRect(-p.s / 2, -p.s / 4, p.s, p.s / 2);
@@ -916,16 +1318,16 @@ function drawHelp() {
   ctx.strokeStyle = TEAL; ctx.lineWidth = 2.4; ctx.stroke();
   txtStroke('HOW TO PLAY', 640, 96, 44, '#ffffff', NAVY, 'center', 8);
   var lines = [
-    ['GOAL', 'Closest stone to the button scores. Every one of your stones'],
-    ['', 'closer than their best counts a point. One team scores per end.'],
-    ['THROW', 'Mouse aims (dotted line = predicted curl). HOLD mouse/Space'],
-    ['', 'to charge power, RELEASE to throw. Q/E or wheel sets curl.'],
-    ['SWEEP', 'While your stone runs, HOLD mouse or S: sweeping makes it'],
-    ['', 'travel farther and curl less. Time it!'],
-    ['RULES', '4 ends × 6 stones. Hammer throws last; blank end keeps it.'],
-    ['', 'Free guard zone: first 4 stones, guards cannot be removed.'],
-    ['', 'Hog line: a stone that stops short (no contact) is removed.'],
-    ['KEYS', 'Arrows aim · A/D curl · H help · P pause · M mute · R restart']
+    ['30 SEC', '1) Mouse aims — dotted line is the predicted curl.'],
+    ['', '2) HOLD mouse/Space to charge, RELEASE at your weight.'],
+    ['', '3) While it runs, HOLD to SWEEP: farther + straighter.'],
+    ['GOAL', 'Closest stone to the button scores; every stone closer'],
+    ['', 'than their best counts. One team scores per end.'],
+    ['MODES', 'QUICK 4×6 · CLASSIC 8×8 · CHAMPIONSHIP 10 ends, 160 stones.'],
+    ['', '6 rinks, 8 ladder skips, 12 scored drills (★★★ each).'],
+    ['RULES', 'Hammer throws last; blank end keeps it; steals score.'],
+    ['', 'Free guard zone + hog line enforced (5-rock rule at 8 stones).'],
+    ['KEYS', 'C shot call · V replay · Q/E curl · H help · P pause · Esc menu']
   ];
   lines.forEach(function (l, i) {
     txt(l[0], 336, 142 + i * 27, 16, '#8fe3d8', 'left', 900);
@@ -940,22 +1342,38 @@ function demoStone(team, x, y, ang) {
 }
 function setupDemo() {
   G.rand = E.rng(20261229);
-  if (SCENE === 'cover') { G.screen = 'cover'; G.difficulty = 'pro'; return; }
-  G.screen = 'game'; G.difficulty = 'pro';
-  G.end = 3; G.hammer = 'red';
-  G.scores = [{ red: 2, yellow: 0 }, { red: 0, yellow: 1 }];
-  G.total = { red: 2, yellow: 1 };
+  G.modeId = 'championship'; G.unlocked = 8;
+  G.beaten = { 0: true, 1: true };
+  G.drillStars = { 'draw-button': 3, 'centre-guard': 3, 'corner-guard': 2,
+    takeout: 3, 'hit-roll': 2, freeze: 3, raise: 2, double: 1,
+    'draw-around': 2, peel: 3, blank: 2, 'last-stone': 1 };
+  if (SCENE === 'cover') {
+    G.screen = 'cover'; G.rinkId = 'harbour'; G.skipIndex = 2; return;
+  }
+  if (SCENE === 'drills') { G.screen = 'drills'; G.rinkId = 'velvet'; return; }
+  if (SCENE === 'ladder') { G.screen = 'ladder'; G.rinkId = 'aurora'; G.skipIndex = 2; return; }
+  G.screen = 'game'; G.rinkId = 'harbour'; G.skipIndex = 2;
+  G.stats = { throws: 31, takeouts: 4, guards: 3, shotRocks: 6,
+              errSum: 300, errN: 10, sweepSecs: 12 };
+  G.end = 7; G.endsTotal = 10; G.hammer = 'red';
+  G.scores = [{ red: 2, yellow: 0 }, { red: 0, yellow: 1 },
+              { red: 1, yellow: 0 }, { red: 0, yellow: 2 },
+              { red: 3, yellow: 0 }, { red: 0, yellow: 1 }];
+  G.total = { red: 6, yellow: 4 };
   if (SCENE === 'aim') {
-    G.phase = 'charge'; G.shotIndex = 7; G.power = 0.58; G.spin = 0.75;
+    G.phase = 'charge'; G.shotIndex = 13; G.power = 0.58; G.spin = 0.75;
     G.aimAngle = -0.035;
     G.stones = [
       demoStone('yellow', 786, 214, 0.4), demoStone('red', 838, 268, -0.6),
       demoStone('yellow', 726, 292, 1.1), demoStone('red', 620, 192, 0.2),
-      demoStone('yellow', 876, 196, -1.2), demoStone('red', 758, 330, 0.8)
+      demoStone('yellow', 876, 196, -1.2), demoStone('red', 758, 330, 0.8),
+      demoStone('yellow', 618, 252, 0.9), demoStone('red', 700, 150, -0.4)
     ];
-    banner('YOUR SHOT', 'End 3 · you hold the hammer', 99);
+    G.call = E.shotCall({ stones: G.stones, team: 'red', shotIndex: 13,
+      hammer: 'red', stonesPerEnd: 8 });
+    banner('END 7 · YOUR SHOT', 'Championship · you hold the hammer', 99);
   } else if (SCENE === 'sweep') {
-    G.phase = 'moving'; G.shotIndex = 7; G.deliveredTeam = 'red';
+    G.phase = 'moving'; G.shotIndex = 13; G.deliveredTeam = 'red';
     G.sweepAmt = 1;
     var run = demoStone('red', 512, 262, 0);
     run.vx = 210; run.vy = 26; run.spin = 0.75;
@@ -970,15 +1388,15 @@ function setupDemo() {
     }
     banner('', '', 0);
   } else if (SCENE === 'score') {
-    G.phase = 'measure'; G.shotIndex = 12; G.measureTimer = 999;
-    G.scores.push({ red: 3, yellow: 0 }); G.total.red = 5;
+    G.phase = 'measure'; G.shotIndex = 16; G.measureTimer = 999;
+    G.scores.push({ red: 3, yellow: 0 }); G.total.red = 9;
     G.stones = [
       demoStone('red', 780, 228, 0.4), demoStone('red', 816, 262, -0.6),
       demoStone('red', 748, 276, 1.1), demoStone('yellow', 884, 196, -1.2),
       demoStone('yellow', 706, 168, 0.2), demoStone('yellow', 622, 304, 0.8)
     ];
     G.endResult = E.scoreEnd(G.stones);
-    banner('YOU SCORE 3!', 'End 3 · 5 — 1 · hammer passes to the AI', 99);
+    banner('YOU SCORE 3!', 'End 7 · 9 — 4 · hammer passes to VOSS', 99);
   }
 }
 
@@ -993,6 +1411,7 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 resize();
+loadProgress();
 if (DEMO) setupDemo();
 var lastT = performance.now();
 function frame(now) {
@@ -1003,7 +1422,10 @@ function frame(now) {
   ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
   ctx.translate(view.ox, view.oy); ctx.scale(view.scale, view.scale);
   buttons = [];
-  if (G.screen === 'cover') drawCover(); else drawGame();
+  if (G.screen === 'cover') drawCover();
+  else if (G.screen === 'drills') drawDrills();
+  else if (G.screen === 'ladder') drawLadder();
+  else drawGame();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

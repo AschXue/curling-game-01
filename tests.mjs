@@ -178,5 +178,121 @@ function runOut(stones, sweep) {
     stones.every(s => s.y > C.sheet.y0 && s.y < C.sheet.y1 && s.x - C.stoneR <= C.backLine));
 }
 
+// --- modes / rinks / skip ladder -------------------------------------------
+{
+  check('three modes: quick 4x6, classic 8x8, championship 10x8',
+    E.MODES.quick.ends === 4 && E.MODES.quick.stones === 6 &&
+    E.MODES.classic.ends === 8 && E.MODES.classic.stones === 8 &&
+    E.MODES.championship.ends === 10 && E.MODES.championship.stones === 8);
+  check('championship throws 160 stones in a match',
+    E.MODES.championship.ends * E.MODES.championship.stones * 2 === 160);
+  check('six rinks, each with a full palette',
+    E.RINKS.length === 6 &&
+    E.RINKS.every(r => r.name && r.ice0 && r.ice1 && r.board && r.ring && r.deco));
+  check('eight named skips, error shrinking up the ladder',
+    E.SKIPS.length === 8 &&
+    E.SKIPS.every((s, i) => s.name && s.style &&
+      (i === 0 || s.angleSd < E.SKIPS[i - 1].angleSd)));
+  check('every skip has a home rink that exists',
+    E.SKIPS.every(s => E.RINKS.some(r => r.id === s.rink)));
+  const o16 = E.throwOrder('yellow', 8);
+  check('8-stone end: 16 throws, hammer last',
+    o16.length === 16 && o16[0] === 'red' && o16[15] === 'yellow');
+  // Five-rock rule in 8-stone modes: guard still protected on stone 5.
+  const g = E.stone('yellow', C.hogFar + 34, 240);
+  const before = E.cloneStones([g]);
+  check('FGZ five-rock rule protects guard on 5th stone',
+    E.applyFGZ(before, [E.stone('red', 760, 240)], 99997, 5, 'red', 5).violation);
+  check('FGZ five-rock rule releases on 6th stone',
+    !E.applyFGZ(before, [E.stone('red', 760, 240)], 99996, 6, 'red', 5).violation);
+  // AI plays a full 16-stone championship end against the champion skip.
+  const rand = E.rng(777);
+  let stones = [];
+  const order = E.throwOrder('red', 8);
+  for (let i = 0; i < order.length; i++) {
+    const team = order[i];
+    const plan = E.chooseShot({ stones, team, shotIndex: i, hammer: 'red',
+      scoreDiff: 0, end: 10, skip: E.SKIPS[7], stonesPerEnd: 8, rand });
+    const b4 = E.cloneStones(stones);
+    const s = E.stone(team, C.hackX, C.centerY);
+    const v = E.speedForPower(plan.power);
+    s.vx = Math.cos(plan.angle) * v; s.vy = Math.sin(plan.angle) * v; s.spin = plan.spin;
+    stones.push(s);
+    let t = 0;
+    while (E.anyMoving(stones) && t < 15) { E.step(stones, 1 / 240); E.cullOut(stones); t += 1 / 240; }
+    stones = E.applyFGZ(b4, stones, s.id, i + 1, team, 5).stones;
+    E.applyHogRule(stones, s.id);
+  }
+  check('championship 16-stone AI end settles in bounds',
+    stones.length <= 16 && stones.every(s => s.y > C.sheet.y0 && s.y < C.sheet.y1),
+    `stones=${stones.length}`);
+}
+
+// --- shot-call advisor -------------------------------------------------------
+{
+  const open = E.shotCall({ stones: [], team: 'red', shotIndex: 0, hammer: 'red', stonesPerEnd: 8 });
+  check('call: centre guard with hammer on stone 1', open.call === 'CENTRE GUARD');
+  const open2 = E.shotCall({ stones: [], team: 'red', shotIndex: 0, hammer: 'yellow', stonesPerEnd: 8 });
+  check('call: corner draw without hammer', open2.call === 'CORNER DRAW');
+  const oppRock = E.stone('yellow', C.button.x - 10, C.centerY);
+  const late = E.shotCall({ stones: [oppRock], team: 'red', shotIndex: 15, hammer: 'red', stonesPerEnd: 8 });
+  check('call: takeout their shot rock with last stone', late.call === 'TAKEOUT');
+  const guard = E.stone('yellow', C.hogFar + 40, C.centerY);
+  const buried = E.shotCall({ stones: [oppRock, guard], team: 'red', shotIndex: 6, hammer: 'red', stonesPerEnd: 8 });
+  check('call: draw around a buried shot rock', buried.call === 'DRAW AROUND');
+  const mine = E.stone('red', C.button.x - 12, C.centerY);
+  const protect = E.shotCall({ stones: [mine], team: 'red', shotIndex: 4, hammer: 'red', stonesPerEnd: 8 });
+  check('call: guard your own shot rock', protect.call === 'GUARD');
+  check('every call carries aim, spin, weight and a reason',
+    [open, open2, late, buried, protect].every(c =>
+      isFinite(c.angle) && c.power > 0 && c.power <= 1 && c.weight && c.reason));
+}
+
+// --- drills: 12 challenges, each with a solver-verified scoring line --------
+{
+  check('twelve drills with briefs and setups',
+    E.DRILLS.length === 12 && E.DRILLS.every(d => d.name && d.brief && d.setup.length >= 1));
+  check('star thresholds 35/60/85',
+    E.starsFor(34) === 0 && E.starsFor(35) === 1 && E.starsFor(60) === 2 &&
+    E.starsFor(85) === 3 && E.starsFor(100) === 3);
+  function attempt(drill, tx, ty, spin, extra) {
+    const before = E.drillStones(drill);
+    const stones = E.cloneStones(before);
+    const a = E.aimAt(tx, ty, spin, extra || 0);
+    const s = E.stone('red', C.hackX, C.centerY);
+    const v = E.speedForPower(a.power);
+    s.vx = Math.cos(a.angle) * v; s.vy = Math.sin(a.angle) * v; s.spin = spin;
+    stones.push(s);
+    let t = 0;
+    while (E.anyMoving(stones) && t < 15) { E.step(stones, 1 / 240); E.cullOut(stones); t += 1 / 240; }
+    E.applyHogRule(stones, s.id);
+    return E.evaluateDrill(drill, before, stones, s.id);
+  }
+  const D = id => E.DRILLS.find(d => d.id === id);
+  const B = C.button;
+  const lines = [
+    ['draw-button', B.x, B.y, 0.75, 0, 3],
+    ['centre-guard', B.x - 174, B.y, 0.75, 0, 3],
+    ['corner-guard', B.x - 150, B.y + 105, 0.75, 0, 3],
+    ['takeout', B.x - 10, B.y, 0.3, 95, 2],
+    ['hit-roll', B.x + 30, B.y - 42, 0.3, 95, 2],
+    ['freeze', B.x - 64, B.y + 20, 0.75, 0, 2],
+    ['raise', B.x - 185, B.y, 0.3, 130, 2],
+    ['double', B.x - 55, B.y - 49, 0.3, 150, 3],
+    ['draw-around', B.x - 35, B.y + 40, -0.75, 0, 1],
+    ['peel', B.x - 190, B.y - 26, -0.3, 150, 2],
+    ['blank', B.x - 26, B.y - 14, 0.3, 110, 3],
+    ['last-stone', B.x - 2, B.y - 2, 0.75, 0, 3]
+  ];
+  for (const [id, tx, ty, spin, extra, minStars] of lines) {
+    const r = attempt(D(id), tx, ty, spin, extra);
+    check(`drill ${id} is beatable (${r.points} pts)`, r.stars >= minStars,
+      `${r.points} pts, ${r.stars} stars: ${r.headline}`);
+  }
+  // A whiff scores nothing: hogged stone on the draw drill.
+  const whiff = attempt(D('draw-button'), B.x, B.y, 0.75, -260);
+  check('drill whiff earns no stars', whiff.stars === 0, JSON.stringify(whiff));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
